@@ -1,16 +1,17 @@
-"""Portrait fireworks recreation: all effects are drawn locally with Pygame.
+"""Portrait fireworks recreation, web version (pygame-ce + pygbag).
 
-python -m pip install -r requirements.txt
-python happy_new_year.py
-SPACE replay | P pause | ESC quit | S save screenshot
+Runs on the desktop (python main.py) and in the browser (pygbag).
+SPACE or tap: replay | P: pause
 """
-import argparse
+import asyncio
 import math
-import os
 import random
-from pathlib import Path
 
-os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
+import pygame as pg
+
+YEAR = '2027'
+MESSAGE = 'Happy New Year'
+WATER_SAMPLES = 2500   # original: 4000 (lower = faster in the browser)
 TAU = math.tau
 WIDTH, HEIGHT, HORIZON = 478, 850, 418
 DURATION = 16.63
@@ -25,27 +26,6 @@ def ease(x):
     return x*x*(3-2*x)
 
 
-def options():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--year', default='2027')
-    p.add_argument('--message', default='Happy New Year')
-    p.add_argument('--scale', type=float, default=1., help='Window scale, e.g. 1.25')
-    p.add_argument('--fps', type=int, default=60)
-    p.add_argument('--once', action='store_true')
-    p.add_argument('--headless', action='store_true')
-    p.add_argument('--frames', type=int, default=0)
-    p.add_argument('--snapshot-dir', type=Path, help='Save frames at 2, 4, 6, 8, 10, 12 and 14 seconds')
-    p.add_argument('--screenshot', type=Path, help='Save the final rendered frame')
-    args = p.parse_args()
-    if not .5 <= args.scale <= 3:
-        p.error('--scale must be between 0.5 and 3')
-    if not 15 <= args.fps <= 120:
-        p.error('--fps must be between 15 and 120')
-    if args.frames < 0:
-        p.error('--frames cannot be negative')
-    return args
-
-
 class Show:
     """Deterministic, time-based rendering keeps speed independent of frame rate."""
     def __init__(self, pg, year, message):
@@ -58,9 +38,9 @@ class Show:
         self.glows = {}
         self.palette = [(255,222,151), (255,138,156), (126,190,255),
                         (153,249,182), (224,174,255), (255,245,220)]
-        self.editor_font = self.font('consolas', 12)
-        self.ui_font = self.font('consolas', 11, True)
-        self.tiny_font = self.font('consolas', 8)
+        self.editor_font = self.font('mono', 12)
+        self.ui_font = self.font('mono', 11, True)
+        self.tiny_font = self.font('mono', 8)
         self.make_city()
         self.year = self.make_text(year, (35, 145, 411, 147), (255,240,179), 1.05, True)
         self.greeting = self.make_text(message, (29, 78, 422, 51), (246,255,248), 1.0)
@@ -73,7 +53,7 @@ class Show:
                       self.rng.random()*TAU) for _ in range(245)]
         self.water_samples = [(self.rng.randrange(2,476), self.rng.randrange(2,65),
                                self.rng.random(), self.rng.random()*TAU)
-                              for _ in range(4000)]
+                              for _ in range(WATER_SAMPLES)]
         # The editor is a visual transcription, not the implementation being executed.
         self.code = '\n'.join([
             '# CoderAsia • New Year '+year,
@@ -89,7 +69,11 @@ class Show:
             '    stage.mirror_water(ripples=True)', '    return stage.render("@coder.asia")'])
 
     def font(self, name, size, bold=False, italic=False):
-        return self.pg.font.SysFont(name, size, bold, italic)
+        if name == 'mono':
+            f = 'fonts/DejaVuSansMono-Bold.ttf' if bold else 'fonts/DejaVuSansMono.ttf'
+        else:
+            f = 'fonts/DejaVuSerif-BoldItalic.ttf'
+        return self.pg.font.Font(f, size)
 
     def make_city(self):
         pg, r = self.pg, self.rng
@@ -128,7 +112,7 @@ class Show:
 
     def make_text(self, text, rect, color, step, numerals=False):
         pg, r = self.pg, self.rng
-        font = self.font('timesnewroman' if numerals else 'georgia', 180, True, True)
+        font = self.font('serif', 180)
         mask = font.render(text, True, 'white')
         # Tight ink bounding box, then fit to the reference's proportions.
         bounds = mask.get_bounding_rect(min_alpha=80)
@@ -365,54 +349,30 @@ class Show:
         return self.canvas
 
 
-def main():
-    args=options()
-    if args.headless:
-        os.environ['SDL_VIDEODRIVER']='dummy'
-    try:
-        import pygame as pg
-    except ImportError:
-        raise SystemExit('Install the dependency first: python -m pip install -r requirements.txt')
+async def main():
     pg.display.init(); pg.font.init()
-    size=(round(WIDTH*args.scale),round(HEIGHT*args.scale))
-    screen=pg.display.set_mode(size)
-    pg.display.set_caption('New Year Fireworks V2 | SPACE replay | P pause | ESC quit')
-    show=Show(pg,str(args.year),args.message)
-    clock=pg.time.Clock()
-    t=0.; frames=0; paused=False; running=True; saved=set()
-    screenshot=args.screenshot
-    while running:
-        dt=1/args.fps if args.headless else min(clock.tick(args.fps)/1000,.10)
+    screen = pg.display.set_mode((WIDTH, HEIGHT), pg.SCALED)
+    pg.display.set_caption('New Year Fireworks | SPACE/tap replay | P pause')
+    show = Show(pg, YEAR, MESSAGE)
+    clock = pg.time.Clock()
+    t = 0.; paused = False
+    while True:
+        dt = min(clock.tick(60) / 1000, .10)
         for e in pg.event.get():
-            if e.type==pg.QUIT:
-                running=False
-            elif e.type==pg.KEYDOWN:
-                if e.key==pg.K_ESCAPE: running=False
-                elif e.key==pg.K_SPACE: t=0.; saved.clear()
-                elif e.key==pg.K_p: paused=not paused
-                elif e.key==pg.K_s:
-                    pg.image.save(show.canvas,str(Path.cwd()/'fireworks_screenshot.png'))
-        if not running: break
-        if not paused: t+=dt
-        end=t>=DURATION
-        if end and not args.once: t%=DURATION
-        frame=show.render(min(t,DURATION))
-        screen.blit(frame if size==(WIDTH,HEIGHT) else pg.transform.smoothscale(frame,size),(0,0))
+            if e.type == pg.QUIT:
+                return
+            elif e.type == pg.KEYDOWN:
+                if e.key == pg.K_SPACE: t = 0.
+                elif e.key == pg.K_p: paused = not paused
+            elif e.type == pg.MOUSEBUTTONDOWN:
+                t = 0.
+        if not paused:
+            t += dt
+        if t >= DURATION:
+            t %= DURATION
+        screen.blit(show.render(min(t, DURATION)), (0, 0))
         pg.display.flip()
-        frames+=1
-        if args.snapshot_dir:
-            for stamp in (2,4,6,8,10,12,14):
-                if t>=stamp and stamp not in saved:
-                    args.snapshot_dir.mkdir(parents=True,exist_ok=True)
-                    pg.image.save(frame,str(args.snapshot_dir/f'frame_{stamp:02d}.png'))
-                    saved.add(stamp)
-        if (args.frames and frames>=args.frames) or (end and args.once): break
-    if screenshot:
-        screenshot.parent.mkdir(parents=True,exist_ok=True)
-        pg.image.save(show.canvas,str(screenshot))
-    pg.quit()
-    print(f'Completed {frames} frames successfully.')
+        await asyncio.sleep(0)   # required by pygbag: lets the browser breathe
 
 
-if __name__=='__main__':
-    main()
+asyncio.run(main())
